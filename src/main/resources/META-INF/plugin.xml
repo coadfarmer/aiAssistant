@@ -1,29 +1,44 @@
-<!-- Plugin Configuration File. Read more: https://plugins.jetbrains.com/docs/intellij/plugin-configuration-file.html -->
 <idea-plugin>
-    <!-- Unique identifier of the plugin. It should be FQN. It cannot be changed between the plugin versions. -->
-    <id>com.codefarmer.aiAssistant</id>
+    <!-- 插件唯一 ID -->
+    <id>com.codefarmer.aiassistant</id>
 
-    <!-- Public plugin name should be written in Title Case.
-         Guidelines: https://plugins.jetbrains.com/docs/marketplace/plugin-overview-page.html#plugin-name -->
+    <!-- 插件名称 -->
     <name>AiAssistant</name>
 
-    <!-- A displayed Vendor name or Organization ID displayed on the Plugins Page. -->
-    <vendor url="https://www.yourcompany.com">YourCompany</vendor>
+    <!-- 版本号 -->
+    <version>1.0.0</version>
 
-    <!-- Description of the plugin displayed on the Plugin Page and IDE Plugin Manager.
-         Guidelines: https://plugins.jetbrains.com/docs/marketplace/plugin-overview-page.html#plugin-description -->
+    <!-- 作者/公司 -->
+    <vendor email="dev@example.com" url="https://example.com">CodeFarmer</vendor>
+
+    <!-- 简要说明 -->
     <description><![CDATA[
-    Enter short description for your plugin here.<br>
-    <em>most HTML tags may be used</em>
-  ]]></description>
+        AI Assistant: 从选中代码中提取上下文，在 IDE 内与 AI 聊天。
+    ]]></description>
 
-    <!-- Product and plugin compatibility requirements.
-         Read more: https://plugins.jetbrains.com/docs/intellij/plugin-compatibility.html -->
+    <!-- 依赖 IntelliJ 平台 -->
     <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.java</depends>
 
-    <!-- Extension points defined by the plugin.
-         Read more: https://plugins.jetbrains.com/docs/intellij/plugin-extension-points.html -->
+
+    <!-- ============ ToolWindow（聊天窗口） ============ -->
     <extensions defaultExtensionNs="com.intellij">
-
+        <toolWindow
+                id="AI Assistant"
+                anchor="right"
+                factoryClass="com.codefarmer.aiassistant.ChatToolWindowFactory"
+                canCloseContent="false"/>
     </extensions>
+
+    <!-- ============ 右键发送代码到 AI 的 Action ============ -->
+    <actions>
+        <action
+                id="CodeFarmer.SendCodeToAI"
+                class="com.codefarmer.aiassistant.SendCodeToAiAction"
+                text="Send Code to AI Assistant"
+                description="Send selected code and context to AI Assistant chat">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+        </action>
+    </actions>
+
 </idea-plugin>

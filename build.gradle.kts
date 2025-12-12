@@ -22,7 +22,7 @@ dependencies {
         testFramework(org.jetbrains.intellij.platform.gradle.TestFrameworkType.Platform)
 
         // Add necessary plugin dependencies for compilation here, example:
-        // bundledPlugin("com.intellij.java")
+         bundledPlugin("com.intellij.java")
     }
 }
 
@@ -37,6 +37,11 @@ intellijPlatform {
     """.trimIndent()
     }
 }
+
+tasks.named("buildSearchableOptions") {
+    enabled = false
+}
+
 
 tasks {
     // Set the JVM compatibility versions

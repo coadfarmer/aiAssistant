@@ -16,20 +16,21 @@ import com.intellij.psi.search.GlobalSearchScope;
 import com.intellij.psi.search.searches.OverridingMethodsSearch;
 import com.intellij.psi.util.PsiTreeUtil;
 
-import java.util.LinkedHashSet;
-import java.util.Set;
+import java.util.*;
+import java.util.stream.Collectors;
 
 /**
  * 右键菜单：把选中代码 + 相关方法 + 相关类（仅字段），组装成 prompt，发到聊天窗口输入框。
  */
 public class SendCodeToAiAction extends AnAction implements DumbAware {
 
-    /** 最大下钻深度（0 = 当前方法，1 = 子方法，2 = 子方法的子方法 ...） */
-    private static final int MAX_DEPTH = 2;
     /** 最多收集的方法数量，防止爆炸 */
-    private static final int MAX_METHODS = 80;
+    private static final int MAX_METHODS = 120;
     /** 最多收集的类数量 */
     private static final int MAX_CLASSES = 80;
+
+    /** AI 自主决策模式下的硬性上限 */
+    private static final int MAX_AI_STEPS = 8;
 
     @Override
     public void actionPerformed(AnActionEvent e) {
@@ -69,10 +70,24 @@ public class SendCodeToAiAction extends AnAction implements DumbAware {
             return;
         }
 
-        // 2. 收集相关方法（包含 rootMethod 自己 + 子方法；接口方法会展开到实现类）
+        String question = Messages.showMultilineInputDialog(
+                project,
+                "请输入你想让 AI 回答的问题（用于决定是否继续下钻分析）",
+                "AI 分析问题",
+                "",
+                null,
+                null
+        );
+        if (question == null) {
+            return;
+        }
+        question = question.trim();
+
+        // 2. 收集相关方法（包含 rootMethod 自己 + AI 决策下钻）
         Set<PsiMethod> relatedMethods = new LinkedHashSet<>();
+        List<String> decisionLogs = new ArrayList<>();
         if (rootMethod != null) {
-            collectRelatedMethods(project, rootMethod, 0, relatedMethods);
+            collectRelatedMethodsAdaptive(project, rootMethod, question, relatedMethods, decisionLogs);
         }
 
         // 3. 收集相关类（从方法的参数/返回值/局部变量/调用者类型里抽取）
@@ -92,30 +107,42 @@ public class SendCodeToAiAction extends AnAction implements DumbAware {
 
         // 4. 组装 prompt
         StringBuilder prompt = new StringBuilder();
-        prompt.append("请你帮助我分析下面这段 Java 代码以及它相关的上下文。\n\n");
+        prompt.append("你是一名资深 Java 开发，请根据上下文回答问题。\\n\\n");
+        if (!question.isEmpty()) {
+            prompt.append("【用户问题】\\n").append(question).append("\\n\\n");
+        }
 
         // 目标代码片段
-        prompt.append("【目标代码片段】\n");
-        prompt.append("```java\n").append(selectedText).append("\n```\n\n");
+        prompt.append("【目标代码片段】\\n");
+        prompt.append("```java\\n").append(selectedText).append("\\n```\\n\\n");
+
+        // AI 决策轨迹
+        if (!decisionLogs.isEmpty()) {
+            prompt.append("【下钻决策轨迹】\\n");
+            for (String log : decisionLogs) {
+                prompt.append("- ").append(log).append("\\n");
+            }
+            prompt.append("\\n");
+        }
 
         // 相关方法定义
         if (!relatedMethods.isEmpty()) {
-            prompt.append("【相关方法定义】\n");
+            prompt.append("【相关方法定义】\\n");
             for (PsiMethod method : relatedMethods) {
                 PsiClass clazz = method.getContainingClass();
                 String className = clazz != null ? clazz.getQualifiedName() : "<unknown>";
-                prompt.append("// From class: ").append(className).append("\n");
-                prompt.append("```java\n").append(method.getText()).append("\n```\n\n");
+                prompt.append("// From class: ").append(className).append("\\n");
+                prompt.append("```java\\n").append(method.getText()).append("\\n```\\n\\n");
             }
         }
 
         // 相关类定义（仅字段，省略 getter/setter 等方法）
         if (!relatedClasses.isEmpty()) {
-            prompt.append("【相关类定义（仅保留字段）】\n");
+            prompt.append("【相关类定义（仅保留字段）】\\n");
             for (PsiClass clazz : relatedClasses) {
                 String className = clazz.getQualifiedName();
-                prompt.append("// Class: ").append(className).append("\n");
-                prompt.append("```java\n").append(dumpClassEssential(clazz)).append("\n```\n\n");
+                prompt.append("// Class: ").append(className).append("\\n");
+                prompt.append("```java\\n").append(dumpClassEssential(clazz)).append("\\n```\\n\\n");
             }
         }
 
@@ -142,53 +169,173 @@ public class SendCodeToAiAction extends AnAction implements DumbAware {
     // ===================== 方法收集逻辑 =====================
 
     /**
-     * 收集根方法 + 子方法（递归），仅限项目源码中的方法。
-     * 如果是 interface 方法，会自动展开到所有实现类的 override 方法。
+     * AI 风格下钻：
+     * 1) 先判断当前方法是否已足够回答问题；
+     * 2) 不够则在调用的方法中按相关性挑选分支继续；
+     * 3) 若无法判断则遍历所有分支。
      */
-    private void collectRelatedMethods(Project project,
-                                       PsiMethod method,
-                                       int depth,
-                                       Set<PsiMethod> acc) {
-        if (method == null) return;
-        if (depth > MAX_DEPTH) return;
-        if (acc.size() >= MAX_METHODS) return;
+    private void collectRelatedMethodsAdaptive(Project project,
+                                               PsiMethod rootMethod,
+                                               String question,
+                                               Set<PsiMethod> acc,
+                                               List<String> decisionLogs) {
+        recordMethod(project, rootMethod, acc);
 
-        // 如果是接口方法，优先找实现类里的实现方法
+        Queue<PsiMethod> queue = new ArrayDeque<>();
+        Set<PsiMethod> expanded = new HashSet<>();
+        queue.add(rootMethod);
+
+        int step = 0;
+        while (!queue.isEmpty() && step < MAX_AI_STEPS && acc.size() < MAX_METHODS) {
+            PsiMethod current = queue.poll();
+            if (current == null || !expanded.add(current)) {
+                continue;
+            }
+
+            if (question != null && !question.isBlank() && isQuestionCoveredByMethod(question, current)) {
+                decisionLogs.add(String.format("步骤 %d：在 %s 判断当前上下文已足够回答问题，停止继续下钻该分支。", step + 1, methodRef(current)));
+                continue;
+            }
+
+            List<PsiMethod> candidates = resolveCalledMethods(project, current);
+            if (candidates.isEmpty()) {
+                decisionLogs.add(String.format("步骤 %d：%s 未解析到可继续下钻的方法。", step + 1, methodRef(current)));
+                step++;
+                continue;
+            }
+
+            List<PsiMethod> prioritized = prioritizeCandidates(question, candidates);
+            if (prioritized.size() == candidates.size()) {
+                decisionLogs.add(String.format("步骤 %d：%s 无法明确判断最佳分支，按遍历策略继续。", step + 1, methodRef(current)));
+            } else {
+                String picked = prioritized.stream().map(this::methodRef).collect(Collectors.joining(", "));
+                decisionLogs.add(String.format("步骤 %d：%s 选择高相关分支 -> %s", step + 1, methodRef(current), picked));
+            }
+
+            for (PsiMethod next : prioritized) {
+                if (acc.size() >= MAX_METHODS) {
+                    break;
+                }
+                if (recordMethod(project, next, acc)) {
+                    queue.add(next);
+                }
+            }
+            step++;
+        }
+
+        if (step >= MAX_AI_STEPS) {
+            decisionLogs.add("达到最大下钻步数上限，停止继续分析以防上下文膨胀。");
+        }
+    }
+
+    private boolean recordMethod(Project project, PsiMethod method, Set<PsiMethod> acc) {
+        if (method == null || !isInProjectSource(project, method) || acc.size() >= MAX_METHODS) {
+            return false;
+        }
+
         if (isInterfaceMethod(method)) {
             Set<PsiMethod> implMethods = findImplementationMethods(project, method);
             if (!implMethods.isEmpty()) {
+                boolean added = false;
                 for (PsiMethod impl : implMethods) {
-                    collectRelatedMethods(project, impl, depth, acc);
+                    if (acc.size() >= MAX_METHODS) break;
+                    added |= acc.add(impl);
                 }
-                // 接口方法可以选择不加入 acc，避免重复；如果你想保留接口声明，可以在这里 acc.add(method)
-                return;
+                return added;
             }
-            // 没有实现类，就当成普通方法继续向下（前提是它在项目源码中）
         }
 
-        if (!isInProjectSource(project, method)) {
-            // 不在项目源码里（比如 Maven 依赖中的方法），直接跳过
-            return;
-        }
+        return acc.add(method);
+    }
 
-        if (!acc.add(method)) {
-            // 已经加入过了，避免死循环
-            return;
-        }
+    private List<PsiMethod> resolveCalledMethods(Project project, PsiMethod method) {
+        LinkedHashSet<PsiMethod> result = new LinkedHashSet<>();
 
-        // 遍历方法体里的所有方法调用
         method.accept(new JavaRecursiveElementVisitor() {
             @Override
             public void visitMethodCallExpression(PsiMethodCallExpression expression) {
                 super.visitMethodCallExpression(expression);
-                if (acc.size() >= MAX_METHODS) return;
-
                 PsiMethod target = expression.resolveMethod();
-                if (target != null) {
-                    collectRelatedMethods(project, target, depth + 1, acc);
+                if (target == null) {
+                    return;
+                }
+                if (isInterfaceMethod(target)) {
+                    result.addAll(findImplementationMethods(project, target));
+                } else if (isInProjectSource(project, target)) {
+                    result.add(target);
                 }
             }
         });
+
+        return new ArrayList<>(result);
+    }
+
+    private List<PsiMethod> prioritizeCandidates(String question, List<PsiMethod> candidates) {
+        if (question == null || question.isBlank()) {
+            return candidates;
+        }
+
+        List<String> questionTokens = tokenize(question);
+        Map<PsiMethod, Integer> scores = new LinkedHashMap<>();
+
+        int maxScore = 0;
+        for (PsiMethod method : candidates) {
+            String text = method.getText();
+            int score = 0;
+            for (String token : questionTokens) {
+                if (text.contains(token) || method.getName().toLowerCase(Locale.ROOT).contains(token)) {
+                    score++;
+                }
+            }
+            scores.put(method, score);
+            maxScore = Math.max(maxScore, score);
+        }
+
+        if (maxScore <= 0) {
+            return candidates;
+        }
+
+        List<PsiMethod> filtered = new ArrayList<>();
+        for (PsiMethod method : candidates) {
+            if (scores.getOrDefault(method, 0) == maxScore) {
+                filtered.add(method);
+            }
+        }
+        return filtered.isEmpty() ? candidates : filtered;
+    }
+
+    private boolean isQuestionCoveredByMethod(String question, PsiMethod method) {
+        List<String> tokens = tokenize(question);
+        if (tokens.isEmpty()) {
+            return false;
+        }
+
+        String methodText = method.getText().toLowerCase(Locale.ROOT);
+        long matched = tokens.stream().filter(methodText::contains).count();
+
+        // 命中 70% 以上关键词，认为当前方法已足够回答
+        return matched >= Math.ceil(tokens.size() * 0.7);
+    }
+
+    private List<String> tokenize(String input) {
+        if (input == null || input.isBlank()) {
+            return Collections.emptyList();
+        }
+
+        String[] raw = input.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}_]+");
+        List<String> tokens = new ArrayList<>();
+        for (String token : raw) {
+            if (token.length() >= 2) {
+                tokens.add(token);
+            }
+        }
+        return tokens;
+    }
+
+    private String methodRef(PsiMethod method) {
+        PsiClass clazz = method.getContainingClass();
+        String className = clazz != null ? clazz.getName() : "<unknown>";
+        return className + "." + method.getName() + "()";
     }
 
     /** 判断是不是 interface 上声明的方法 */
